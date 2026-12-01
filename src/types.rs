@@ -1,0 +1,214 @@
+use std::collections::BTreeMap;
+
+use base64::Engine;
+use serde::{Deserialize, Deserializer, Serialize, de};
+use serde_json::Value;
+
+use crate::Error;
+
+pub type Questions = BTreeMap<String, Question>;
+pub type ChoiceCriteria = BTreeMap<String, Value>;
+
+/// Criteria and instructions accept JSON text, objects, arrays, or null.
+/// To include an image, use its reference in the JSON and attach it to the request.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum Question {
+    Noul {
+        #[serde(default)]
+        instructions: Value,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        criteria: Option<NoulCriteria>,
+    },
+    Choice {
+        #[serde(default)]
+        instructions: Value,
+        criteria: ChoiceCriteria,
+    },
+    Score {
+        #[serde(default)]
+        instructions: Value,
+        criteria: Vec<Value>,
+    },
+    Box {
+        #[serde(default)]
+        instructions: Value,
+    },
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct NoulCriteria {
+    #[serde(rename = "true", skip_serializing_if = "Option::is_none")]
+    pub yes: Option<Value>,
+    #[serde(rename = "false", skip_serializing_if = "Option::is_none")]
+    pub no: Option<Value>,
+}
+
+pub fn noul(instructions: impl Into<Value>) -> Question {
+    Question::Noul {
+        instructions: instructions.into(),
+        criteria: None,
+    }
+}
+
+pub fn choice(instructions: impl Into<Value>, criteria: ChoiceCriteria) -> Question {
+    Question::Choice {
+        instructions: instructions.into(),
+        criteria,
+    }
+}
+
+pub fn score(
+    instructions: impl Into<Value>,
+    criteria: impl IntoIterator<Item = impl Into<Value>>,
+) -> Question {
+    Question::Score {
+        instructions: instructions.into(),
+        criteria: criteria.into_iter().map(Into::into).collect(),
+    }
+}
+
+/// Locate an object in an image. Use the `jev-preview` model.
+pub fn box_question(instructions: impl Into<Value>) -> Question {
+    Question::Box {
+        instructions: instructions.into(),
+    }
+}
+
+/// Raw PNG or JPEG bytes to send as a multipart asset.
+#[derive(Clone)]
+pub struct Image(pub(crate) Vec<u8>);
+
+impl Image {
+    pub fn new(bytes: impl Into<Vec<u8>>) -> Result<Self, Error> {
+        let bytes = bytes.into();
+        if bytes.is_empty() {
+            return Err(Error::InvalidRequest("Image data is empty".into()));
+        }
+        Ok(Self(bytes))
+    }
+
+    pub fn from_base64(text: &str) -> Result<Self, Error> {
+        Self::new(base64::engine::general_purpose::STANDARD.decode(text)?)
+    }
+
+    pub(crate) fn content_type(&self) -> &'static str {
+        if self.0.starts_with(b"\x89PNG\r\n\x1a\n") {
+            "image/png"
+        } else if self.0.starts_with(b"\xff\xd8\xff") {
+            "image/jpeg"
+        } else {
+            "application/octet-stream"
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct SystemOneRequest {
+    pub state: Value,
+    pub questions: Questions,
+    pub model: Option<String>,
+    /// Image references must occur in the state, instructions, or criteria.
+    pub assets: BTreeMap<String, Image>,
+    /// Additional top-level API fields, including explicit null values.
+    pub extra: serde_json::Map<String, Value>,
+}
+
+impl SystemOneRequest {
+    pub fn new<K>(
+        state: impl Into<Value>,
+        questions: impl IntoIterator<Item = (K, Question)>,
+    ) -> Self
+    where
+        K: Into<String>,
+    {
+        Self {
+            state: state.into(),
+            questions: questions.into_iter().map(|(k, v)| (k.into(), v)).collect(),
+            model: None,
+            assets: BTreeMap::new(),
+            extra: serde_json::Map::new(),
+        }
+    }
+
+    pub fn with_model(mut self, model: impl Into<String>) -> Self {
+        self.model = Some(model.into());
+        self
+    }
+
+    pub fn with_asset(mut self, reference: impl Into<String>, image: Image) -> Self {
+        self.assets.insert(reference.into(), image);
+        self
+    }
+}
+
+/// Results are keyed by the names from the request.
+#[derive(Debug, Clone, Deserialize)]
+pub struct SystemOneResult {
+    pub model: String,
+    pub answers: BTreeMap<String, Answer>,
+    pub usage: Usage,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum Answer {
+    Noul {
+        noul: f64,
+    },
+    Choice {
+        choice: String,
+        confidence: f64,
+        probabilities: BTreeMap<String, f64>,
+    },
+    Score {
+        score: f64,
+        confidence: f64,
+        #[serde(deserialize_with = "deserialize_score_indices")]
+        legend: BTreeMap<usize, Value>,
+        #[serde(deserialize_with = "deserialize_score_indices")]
+        probabilities: BTreeMap<usize, f64>,
+    },
+    Box {
+        #[serde(rename = "box")]
+        coordinates: BoxCoordinates,
+        confidence: Option<f64>,
+    },
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct BoxCoordinates {
+    pub top: f64,
+    pub bottom: f64,
+    pub left: f64,
+    pub right: f64,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct Usage {
+    pub input_tokens: Option<u64>,
+    pub output_tokens: Option<u64>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct ModelCard {
+    pub name: String,
+    pub description: String,
+    pub release_date: String,
+}
+
+// Serde buffers tagged enum data, so JSON object keys arrive as strings here.
+fn deserialize_score_indices<'de, D, T>(deserializer: D) -> Result<BTreeMap<usize, T>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    BTreeMap::<String, T>::deserialize(deserializer)?
+        .into_iter()
+        .map(|(key, value)| {
+            key.parse()
+                .map(|index| (index, value))
+                .map_err(de::Error::custom)
+        })
+        .collect()
+}
