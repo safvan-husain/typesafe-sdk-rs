@@ -12,16 +12,22 @@ pub use types::*;
 
 /// Defines keyed questions.
 ///
-/// Noul entries generate `run_questions(client, state)`, which sends the request
-/// and returns `Result<QuestionAnswers, RunQuestionsError>`. Each answer field
-/// is a `NoulAnswer` unless a `handle: |answer| -> Output { ... }` converts it.
-/// `instructions` is required. Optional `criteria: { yes: ..., no: ... }`
-/// accepts either or both criteria. Instructions and criteria accept strings
-/// or other values convertible to JSON.
+/// Typed entries use `noul`, `choice`, `score`, or `box` and generate
+/// `run_questions(client, state)`. Each has `instructions` and can use
+/// `handle: |answer| -> Output { ... }` to convert its typed answer.
+/// Noul accepts optional `criteria: { yes: ..., no: ... }`. Choice takes a
+/// `ChoiceCriteria` expression and Score takes an iterable of rubric entries.
+/// Box takes instructions and returns coordinates.
 ///
-/// An optional leading `on_lookup_error: |error| { ... };` receives a reference
-/// to the first missing or wrong-kind answer error. Answer handlers run after
-/// every lookup succeeds.
+/// Optional settings, in order, are `input: name: Type;`, `model: expr;`,
+/// `assets: expr;`, and `on_lookup_error: |error| { ... };`. Input adds an
+/// argument to the runner and can be used in the request and handlers. Assets
+/// are an iterable of (reference, image) pairs. A reference must appear in the
+/// state, instructions, or criteria.
+///
+/// The runner returns one error for the request or lookup. Answer handlers run
+/// only after all lookups succeed. A `dynamic: expr;` group replaces the fixed
+/// entries with runtime (key, question) pairs and returns a map of answers.
 ///
 /// With `key: question_expression` entries, the macro still generates
 /// `build_questions` and `read_answers`, and each answer field is an
@@ -29,54 +35,122 @@ pub use types::*;
 /// every question at compile time. Generated items are private to the invoking module.
 #[macro_export]
 macro_rules! define_questions {
-    (on_lookup_error: |$error:ident| $on_error:block; $($questions:tt)+) => {
-        $crate::define_questions!(@noul [|$error| $on_error] $($questions)+);
+    (@options [$($opts:tt)*] input: $input:ident: $ty:ty; $($rest:tt)+) => {
+        $crate::define_questions!(@options [$($opts)* input $input: $ty;] $($rest)+);
+    };
+    (@options [$($opts:tt)*] model: $model:expr; $($rest:tt)+) => {
+        $crate::define_questions!(@options [$($opts)* model $model;] $($rest)+);
+    };
+    (@options [$($opts:tt)*] assets: $assets:expr; $($rest:tt)+) => {
+        $crate::define_questions!(@options [$($opts)* assets $assets;] $($rest)+);
+    };
+    (@options [$($opts:tt)*] on_lookup_error: |$error:ident| $body:block; $($rest:tt)+) => {
+        $crate::define_questions!(@options [$($opts)* on_error |$error| $body;] $($rest)+);
+    };
+    (@options $opts:tt $key:ident: $kind:ident { instructions: $($entry:tt)* } $($rest:tt)*) => {
+        $crate::define_questions!(@entries $opts [] $key: $kind { instructions: $($entry)* } $($rest)*, @end);
+    };
+    (@options $opts:tt dynamic: $questions:expr;) => {
+        $crate::define_questions!(@dynamic $opts $questions);
     };
 
-    ($key:ident: noul { $($entry:tt)* } $($rest:tt)*) => {
-        $crate::define_questions!(@noul [] $key: noul { $($entry)* } $($rest)*);
+    (@entries $opts:tt [$($entries:tt)+] $(,)* @end) => {
+        $crate::define_questions!(@typed $opts $($entries)+);
     };
-
-    (@noul [$(|$error:ident| $on_error:block)?] $($key:ident: noul {
+    (@entries $opts:tt [$($entries:tt)*] $key:ident: noul {
+        instructions: $instructions:expr,
+        criteria: { $($criterion:ident: $value:expr),+ $(,)? }
+        $(, handle: |$answer:ident| -> $output:ty $body:block)? $(,)?
+    }, $($rest:tt)*) => {
+        $crate::define_questions!(@entries $opts [$($entries)*
+            ($key noul [$crate::Question::Noul {
+                instructions: ($instructions).into(),
+                criteria: Some($crate::NoulCriteria {
+                    $($criterion: Some(($value).into())),+,
+                    ..$crate::NoulCriteria::default()
+                }),
+            }] [$(|$answer| -> $output $body)?])
+        ] $($rest)*);
+    };
+    (@entries $opts:tt [$($entries:tt)*] $key:ident: $kind:ident {
         instructions: $instructions:expr
-        $(, criteria: { $($criterion:ident: $criterion_value:expr),+ $(,)? })?
-        $(, handle: |$answer:ident| -> $output:ty $body:block)?
-        $(,)?
-    }),+ $(,)?) => {
+        $(, criteria: $criteria:expr)?
+        $(, handle: |$answer:ident| -> $output:ty $body:block)? $(,)?
+    }, $($rest:tt)*) => {
+        $crate::define_questions!(@entries $opts [$($entries)*
+            ($key $kind [$crate::define_questions!(@question $kind $instructions $(, $criteria)?)]
+                [$(|$answer| -> $output $body)?])
+        ] $($rest)*);
+    };
+
+    (@typed [
+        $(input $input:ident: $input_type:ty;)?
+        $(model $model:expr;)?
+        $(assets $assets:expr;)?
+        $(on_error |$error:ident| $on_error:block;)?
+    ] $(($key:ident $kind:ident [$question:expr]
+        [$(|$answer:ident| -> $output:ty $body:block)?]))+) => {
         #[allow(dead_code)] // Consumers can explicitly ignore answer fields.
         struct QuestionAnswers {
-            $($key: $crate::define_questions!(@output $($output)?)),+
+            $($key: $crate::define_questions!(@output $kind $($output)?)),+
         }
 
         async fn run_questions(
             client: &$crate::TypeSafeClient,
             state: impl Into<$crate::__JsonValue>,
+            $($input: $input_type,)?
         ) -> ::core::result::Result<QuestionAnswers, $crate::RunQuestionsError> {
-            fn read_answers(
-                result: &$crate::SystemOneResult,
-            ) -> ::core::result::Result<QuestionAnswers, $crate::AnswerLookupError> {
-                $(let $key = result.noul(stringify!($key))?;)+
+            let request = $crate::SystemOneRequest::new(state, [$( (stringify!($key), $question) ),+]);
+            let request = $crate::define_questions!(@configure request [ $($model)? ] [ $($assets)? ]);
+            let mut result = client.system_one(request).await?;
+            let answers: ::core::result::Result<_, $crate::AnswerLookupError> = (|| {
+                $(let $key = result.__take_answer::<$crate::define_questions!(@answer_type $kind)>(
+                    stringify!($key),
+                )?;)+
                 Ok(QuestionAnswers {
-                    $($key: $crate::define_questions!(@handle $key
+                    $($key: $crate::define_questions!(@handle $kind, $key
                         $(, |$answer| -> $output $body)?
                     )),+
                 })
-            }
-
-            let request = $crate::SystemOneRequest::new(state, [$(
-                (stringify!($key), $crate::Question::Noul {
-                    instructions: ($instructions).into(),
-                    criteria: $crate::define_questions!(@criteria $($($criterion: $criterion_value),+)?),
-                }),
-            )+]);
-            let result = client.system_one(request).await?;
-            let answers = read_answers(&result);
+            })();
             $(let answers = answers.inspect_err(|$error| $on_error);)?
             Ok(answers?)
         }
     };
 
-    ($($key:ident: $question:expr),+ $(,)?) => {
+    (@dynamic [
+        $(input $input:ident: $input_type:ty;)?
+        $(model $model:expr;)?
+        $(assets $assets:expr;)?
+        $(on_error |$error:ident| $on_error:block;)?
+    ] $questions:expr) => {
+        async fn run_questions(
+            client: &$crate::TypeSafeClient,
+            state: impl Into<$crate::__JsonValue>,
+            $($input: $input_type,)?
+        ) -> ::core::result::Result<
+            ::std::collections::BTreeMap<::std::string::String, $crate::Answer>,
+            $crate::RunQuestionsError,
+        > {
+            let request = $crate::SystemOneRequest::new(state, $questions);
+            let request = $crate::define_questions!(@configure request [ $($model)? ] [ $($assets)? ]);
+            let expected = request.__question_kinds();
+            let result = client.system_one(request).await?;
+            let answers = result.__take_dynamic_answers(expected);
+            $(let answers = answers.inspect_err(|$error| $on_error);)?
+            Ok(answers?)
+        }
+    };
+
+    (@configure $request:ident [$($model:expr)?] [$($assets:expr)?]) => {{
+        $(let $request = $request.with_model($model);)?
+        $(let $request = ($assets).into_iter().fold($request, |request, (reference, image)| {
+            request.with_asset(reference, image)
+        });)?
+        $request
+    }};
+
+    (@options [] $($key:ident: $question:expr),+ $(,)?) => {
         $crate::define_questions!(@request $($key: $question),+);
 
         #[allow(dead_code)] // Consumers can explicitly ignore answer fields.
@@ -112,19 +186,29 @@ macro_rules! define_questions {
         }
     };
 
-    (@criteria) => { ::core::option::Option::None };
-    (@criteria $($criterion:ident: $value:expr),+) => {
-        ::core::option::Option::Some($crate::NoulCriteria {
-            $($criterion: ::core::option::Option::Some(($value).into())),+,
-            ..$crate::NoulCriteria::default()
-        })
+    (@question noul $instructions:expr) => { $crate::noul($instructions) };
+    (@question choice $instructions:expr, $criteria:expr) => { $crate::choice($instructions, $criteria) };
+    (@question score $instructions:expr, $criteria:expr) => { $crate::score($instructions, $criteria) };
+    (@question box $instructions:expr) => { $crate::box_question($instructions) };
+
+    (@answer_type noul) => { $crate::NoulAnswer };
+    (@answer_type choice) => { $crate::ChoiceAnswer };
+    (@answer_type score) => { $crate::ScoreAnswer };
+    (@answer_type box) => { $crate::BoxAnswer };
+
+    (@output $kind:ident) => { $crate::define_questions!(@answer_type $kind) };
+    (@output $kind:ident $output:ty) => { $output };
+
+    (@handle $kind:ident, $value:expr) => { $value };
+    (@handle $kind:ident, $value:expr, |$answer:ident| -> $output:ty $body:block) => {
+        (|$answer: $crate::define_questions!(@answer_type $kind)| -> $output { $body })($value)
     };
 
-    (@output) => { $crate::NoulAnswer };
-    (@output $output:ty) => { $output };
+    (@$stage:ident $($rest:tt)*) => {
+        compile_error!("Invalid define_questions! syntax. Check the question kind, fields, and option order.");
+    };
 
-    (@handle $value:expr) => { $value };
-    (@handle $value:expr, |$answer:ident| -> $output:ty $body:block) => {
-        (|$answer: $crate::NoulAnswer| -> $output { $body })($value)
+    ($($input:tt)+) => {
+        $crate::define_questions!(@options [] $($input)+);
     };
 }

@@ -1,0 +1,132 @@
+//! TypeSafe SDK SystemOne macro examples. Running this example makes no API calls.
+
+#![allow(dead_code)]
+
+fn main() {}
+
+mod all_question_kinds {
+    use serde_json::{Value, json};
+    use typesafe_sdk::{
+        BoxAnswer, ChoiceAnswer, ChoiceCriteria, Image, NoulAnswer, RunQuestionsError, ScoreAnswer,
+        TypeSafeClient, define_questions,
+    };
+
+    const IMAGE_REFERENCE: &str = "<photo>";
+
+    define_questions! {
+        input: image: Image;
+        model: "jev-preview";
+        assets: [(IMAGE_REFERENCE, image)];
+
+        yes_or_no: noul {
+            instructions: "",
+        },
+        pick_one: choice {
+            instructions: "",
+            criteria: ChoiceCriteria::new(),
+        },
+        rating: score {
+            instructions: "",
+            criteria: Vec::<String>::new(),
+        },
+        region: box {
+            instructions: "",
+        },
+    }
+
+    // Fill in the prompts, at least one choice and at least two score levels
+    // before calling this example against the API.
+    async fn ask(
+        client: &TypeSafeClient,
+        state: Value,
+        image: Image,
+    ) -> Result<(NoulAnswer, ChoiceAnswer, ScoreAnswer, BoxAnswer), RunQuestionsError> {
+        let state = json!({ "context": state, "image": IMAGE_REFERENCE });
+        let QuestionAnswers {
+            yes_or_no,
+            pick_one,
+            rating,
+            region,
+        } = run_questions(client, state, image).await?;
+        Ok((yes_or_no, pick_one, rating, region))
+    }
+}
+
+mod runtime_choices {
+    use std::ops::RangeInclusive;
+
+    use serde_json::Value;
+    use typesafe_sdk::{ChoiceCriteria, RunQuestionsError, TypeSafeClient, define_questions};
+
+    struct ChoiceInput {
+        question: String,
+        choices: ChoiceCriteria,
+    }
+
+    define_questions! {
+        input: input: ChoiceInput;
+
+        selection: choice {
+            instructions: input.question,
+            criteria: input.choices,
+            handle: |answer| -> String { answer.choice },
+        },
+    }
+
+    fn numbered_choices(numbers: RangeInclusive<u8>) -> ChoiceCriteria {
+        numbers
+            .map(|number| {
+                (
+                    number.to_string(),
+                    format!("Exactly {number} date mentions").into(),
+                )
+            })
+            .collect()
+    }
+
+    async fn ask_for_number(
+        client: &TypeSafeClient,
+        state: Value,
+    ) -> Result<String, RunQuestionsError> {
+        ask_with_user_choices(
+            client,
+            state,
+            "How many dates are mentioned?".into(),
+            numbered_choices(1..=9),
+        )
+        .await
+    }
+
+    // Both the prompt and the label-to-description map can come from the user.
+    async fn ask_with_user_choices(
+        client: &TypeSafeClient,
+        state: Value,
+        question: String,
+        choices: ChoiceCriteria,
+    ) -> Result<String, RunQuestionsError> {
+        let input = ChoiceInput { question, choices };
+        let answers = run_questions(client, state, input).await?;
+        Ok(answers.selection)
+    }
+}
+
+mod runtime_question_keys {
+    use std::collections::BTreeMap;
+
+    use serde_json::Value;
+    use typesafe_sdk::{Answer, RunQuestionsError, TypeSafeClient, define_questions, noul};
+
+    define_questions! {
+        input: prompts: BTreeMap<String, String>;
+        dynamic: prompts.into_iter().map(|(key, prompt)| (key, noul(prompt)));
+    }
+
+    // The user supplies the keys as well as the prompts.
+    async fn ask(
+        client: &TypeSafeClient,
+        state: Value,
+        prompts: BTreeMap<String, String>,
+    ) -> Result<BTreeMap<String, Answer>, RunQuestionsError> {
+        run_questions(client, state, prompts).await
+    }
+}

@@ -231,6 +231,118 @@ pub enum Answer {
     },
 }
 
+/// The selected label and its probabilities.
+#[derive(Debug, Clone)]
+pub struct ChoiceAnswer {
+    pub choice: String,
+    pub confidence: f64,
+    pub probabilities: BTreeMap<String, f64>,
+}
+
+/// The score and its rubric.
+#[derive(Debug, Clone)]
+pub struct ScoreAnswer {
+    pub score: f64,
+    pub confidence: f64,
+    pub legend: BTreeMap<usize, Value>,
+    pub probabilities: BTreeMap<usize, f64>,
+}
+
+/// The coordinates returned for an image region.
+#[derive(Debug, Clone)]
+pub struct BoxAnswer {
+    pub coordinates: BoxCoordinates,
+    pub confidence: Option<f64>,
+}
+
+// Used by the exported question macro to move answers into typed fields.
+#[doc(hidden)]
+pub trait __TypedAnswer: Sized {
+    const KIND: &'static str;
+    fn decode(answer: Answer) -> Option<Self>;
+}
+
+macro_rules! typed_answer {
+    ($name:ident, $kind:literal, $pattern:pat => $answer:expr) => {
+        impl __TypedAnswer for $name {
+            const KIND: &'static str = $kind;
+
+            fn decode(answer: Answer) -> Option<Self> {
+                match answer {
+                    $pattern => Some($answer),
+                    _ => None,
+                }
+            }
+        }
+    };
+}
+
+typed_answer!(NoulAnswer, "noul", Answer::Noul { noul } => Self { probability: noul });
+typed_answer!(ChoiceAnswer, "choice", Answer::Choice { choice, confidence, probabilities } =>
+    Self { choice, confidence, probabilities });
+typed_answer!(ScoreAnswer, "score", Answer::Score { score, confidence, legend, probabilities } =>
+    Self { score, confidence, legend, probabilities });
+typed_answer!(BoxAnswer, "box", Answer::Box { coordinates, confidence } =>
+    Self { coordinates, confidence });
+
+impl SystemOneResult {
+    #[doc(hidden)]
+    pub fn __take_answer<T: __TypedAnswer>(&mut self, key: &str) -> Result<T, AnswerLookupError> {
+        let answer = self
+            .answers
+            .remove(key)
+            .ok_or_else(|| AnswerLookupError::Missing { key: key.into() })?;
+        T::decode(answer).ok_or_else(|| AnswerLookupError::WrongType {
+            key: key.into(),
+            expected: T::KIND,
+        })
+    }
+
+    #[doc(hidden)]
+    pub fn __take_dynamic_answers(
+        mut self,
+        expected_kinds: BTreeMap<String, &'static str>,
+    ) -> Result<BTreeMap<String, Answer>, AnswerLookupError> {
+        expected_kinds
+            .into_iter()
+            .map(|(key, expected)| {
+                let answer = self
+                    .answers
+                    .remove(&key)
+                    .ok_or_else(|| AnswerLookupError::Missing { key: key.clone() })?;
+                let kind = match &answer {
+                    Answer::Noul { .. } => "noul",
+                    Answer::Choice { .. } => "choice",
+                    Answer::Score { .. } => "score",
+                    Answer::Box { .. } => "box",
+                };
+                if kind != expected {
+                    return Err(AnswerLookupError::WrongType { key, expected });
+                }
+                Ok((key, answer))
+            })
+            .collect()
+    }
+}
+
+impl SystemOneRequest {
+    #[doc(hidden)]
+    pub fn __question_kinds(&self) -> BTreeMap<String, &'static str> {
+        self.questions
+            .iter()
+            .map(|(key, question)| {
+                let kind = match question {
+                    Question::Noul { .. } => "noul",
+                    Question::Choice { .. } => "choice",
+                    Question::Score { .. } => "score",
+                    Question::Box { .. } => "box",
+                };
+                (key.clone(), kind)
+            })
+            .collect()
+    }
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct BoxCoordinates {
     pub top: f64,
