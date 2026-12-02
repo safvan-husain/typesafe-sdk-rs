@@ -174,6 +174,15 @@ pub enum AnswerLookupError {
     WrongType { key: String, expected: &'static str },
 }
 
+/// The request or answer lookup failed in a generated question runner.
+#[derive(Debug, thiserror::Error)]
+pub enum RunQuestionsError {
+    #[error(transparent)]
+    Request(#[from] Error),
+    #[error(transparent)]
+    AnswerLookup(#[from] AnswerLookupError),
+}
+
 /// A Noul answer with the probability of a yes response.
 #[derive(Debug, Clone, Copy)]
 pub struct NoulAnswer {

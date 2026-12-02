@@ -6,47 +6,73 @@ mod types;
 
 pub use client::{ClientConfig, Error, RequestOptions, TypeSafeClient};
 pub use reqwest::header;
+#[doc(hidden)]
+pub use serde_json::Value as __JsonValue;
 pub use types::*;
 
-/// Defines keyed questions and generates `build_questions` and `read_answers`.
+/// Defines keyed questions.
 ///
-/// With `key: noul { instructions: ... }` entries, each answer field is a
-/// `Result<NoulAnswer, AnswerLookupError>`. Add an optional
-/// `handle: |answer| -> Output { ... }` to transform a successful answer into
-/// `Output`. The handler runs only when the lookup succeeds.
+/// Noul entries generate `run_questions(client, state)`, which sends the request
+/// and returns `Result<QuestionAnswers, RunQuestionsError>`. Each answer field
+/// is a `NoulAnswer` unless a `handle: |answer| -> Output { ... }` converts it.
+/// `instructions` is required. Optional `criteria: { yes: ..., no: ... }`
+/// accepts either or both criteria. Instructions and criteria accept strings
+/// or other values convertible to JSON.
 ///
-/// With `key: question_expression` entries, each answer field is an
+/// An optional leading `on_lookup_error: |error| { ... };` receives a reference
+/// to the first missing or wrong-kind answer error. Answer handlers run after
+/// every lookup succeeds.
+///
+/// With `key: question_expression` entries, the macro still generates
+/// `build_questions` and `read_answers`, and each answer field is an
 /// `Option<&Answer>`. Destructure `QuestionAnswers` without `..` to account for
 /// every question at compile time. Generated items are private to the invoking module.
 #[macro_export]
 macro_rules! define_questions {
-    ($($key:ident: noul {
+    (on_lookup_error: |$error:ident| $on_error:block; $($questions:tt)+) => {
+        $crate::define_questions!(@noul [|$error| $on_error] $($questions)+);
+    };
+
+    ($key:ident: noul { $($entry:tt)* } $($rest:tt)*) => {
+        $crate::define_questions!(@noul [] $key: noul { $($entry)* } $($rest)*);
+    };
+
+    (@noul [$(|$error:ident| $on_error:block)?] $($key:ident: noul {
         instructions: $instructions:expr
-        $(, criteria: $criteria:expr)?
+        $(, criteria: { $($criterion:ident: $criterion_value:expr),+ $(,)? })?
         $(, handle: |$answer:ident| -> $output:ty $body:block)?
         $(,)?
     }),+ $(,)?) => {
-        $crate::define_questions!(@request $($key: $crate::Question::Noul {
-            instructions: ($instructions).into(),
-            criteria: $crate::define_questions!(@criteria $($criteria)?),
-        }),+);
-
         #[allow(dead_code)] // Consumers can explicitly ignore answer fields.
         struct QuestionAnswers {
-            $($key: ::core::result::Result<
-                $crate::define_questions!(@output $($output)?),
-                $crate::AnswerLookupError,
-            >),+
+            $($key: $crate::define_questions!(@output $($output)?)),+
         }
 
-        #[allow(dead_code)] // Consumers can continue using QuestionKey directly.
-        fn read_answers(result: &$crate::SystemOneResult) -> QuestionAnswers {
-            QuestionAnswers {
-                $($key: $crate::define_questions!(@lookup
-                    result.noul(QuestionKey::$key.as_str())
-                    $(, |$answer| -> $output $body)?
-                )),+
+        async fn run_questions(
+            client: &$crate::TypeSafeClient,
+            state: impl Into<$crate::__JsonValue>,
+        ) -> ::core::result::Result<QuestionAnswers, $crate::RunQuestionsError> {
+            fn read_answers(
+                result: &$crate::SystemOneResult,
+            ) -> ::core::result::Result<QuestionAnswers, $crate::AnswerLookupError> {
+                $(let $key = result.noul(stringify!($key))?;)+
+                Ok(QuestionAnswers {
+                    $($key: $crate::define_questions!(@handle $key
+                        $(, |$answer| -> $output $body)?
+                    )),+
+                })
             }
+
+            let request = $crate::SystemOneRequest::new(state, [$(
+                (stringify!($key), $crate::Question::Noul {
+                    instructions: ($instructions).into(),
+                    criteria: $crate::define_questions!(@criteria $($($criterion: $criterion_value),+)?),
+                }),
+            )+]);
+            let result = client.system_one(request).await?;
+            let answers = read_answers(&result);
+            $(let answers = answers.inspect_err(|$error| $on_error);)?
+            Ok(answers?)
         }
     };
 
@@ -87,13 +113,18 @@ macro_rules! define_questions {
     };
 
     (@criteria) => { ::core::option::Option::None };
-    (@criteria $criteria:expr) => { $criteria };
+    (@criteria $($criterion:ident: $value:expr),+) => {
+        ::core::option::Option::Some($crate::NoulCriteria {
+            $($criterion: ::core::option::Option::Some(($value).into())),+,
+            ..$crate::NoulCriteria::default()
+        })
+    };
 
     (@output) => { $crate::NoulAnswer };
     (@output $output:ty) => { $output };
 
-    (@lookup $lookup:expr) => { $lookup };
-    (@lookup $lookup:expr, |$answer:ident| -> $output:ty $body:block) => {
-        ($lookup).map(|$answer: $crate::NoulAnswer| -> $output { $body })
+    (@handle $value:expr) => { $value };
+    (@handle $value:expr, |$answer:ident| -> $output:ty $body:block) => {
+        (|$answer: $crate::NoulAnswer| -> $output { $body })($value)
     };
 }
