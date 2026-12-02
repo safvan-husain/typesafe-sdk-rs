@@ -13,7 +13,8 @@ pub use types::*;
 /// Defines keyed questions.
 ///
 /// Typed entries use `noul`, `choice`, `score`, or `box` and generate
-/// `run_questions(client, state)`. Each has `instructions` and can use
+/// `run_questions(client, state)` and a `QuestionKey` enum. Each has
+/// `instructions` and can use
 /// `handle: |answer| -> Output { ... }` to convert its typed answer.
 /// Noul accepts optional `criteria: { yes: ..., no: ... }`. Choice takes a
 /// `ChoiceCriteria` expression and Score takes an iterable of rubric entries.
@@ -90,6 +91,19 @@ macro_rules! define_questions {
         $(on_error |$error:ident| $on_error:block;)?
     ] $(($key:ident $kind:ident [$question:expr]
         [$(|$answer:ident| -> $output:ty $body:block)?]))+) => {
+        $crate::define_questions!(@keys $($key),+);
+
+        #[cfg(test)]
+        #[allow(dead_code)]
+        fn build_live_question_request(
+            state: $crate::__JsonValue,
+            $($input: $input_type,)?
+        ) -> $crate::SystemOneRequest {
+            $crate::define_questions!(@typed_request state [ $($model)? ] [ $($assets)? ]
+                $(($key, $question)),+
+            )
+        }
+
         #[allow(dead_code)] // Consumers can explicitly ignore answer fields.
         struct QuestionAnswers {
             $($key: $crate::define_questions!(@output $kind $($output)?)),+
@@ -100,12 +114,13 @@ macro_rules! define_questions {
             state: impl Into<$crate::__JsonValue>,
             $($input: $input_type,)?
         ) -> ::core::result::Result<QuestionAnswers, $crate::RunQuestionsError> {
-            let request = $crate::SystemOneRequest::new(state, [$( (stringify!($key), $question) ),+]);
-            let request = $crate::define_questions!(@configure request [ $($model)? ] [ $($assets)? ]);
+            let request = $crate::define_questions!(@typed_request state [ $($model)? ] [ $($assets)? ]
+                $(($key, $question)),+
+            );
             let mut result = client.system_one(request).await?;
             let answers: ::core::result::Result<_, $crate::AnswerLookupError> = (|| {
                 $(let $key = result.__take_answer::<$crate::define_questions!(@answer_type $kind)>(
-                    stringify!($key),
+                    QuestionKey::$key.as_str(),
                 )?;)+
                 Ok(QuestionAnswers {
                     $($key: $crate::define_questions!(@handle $kind, $key
@@ -142,6 +157,14 @@ macro_rules! define_questions {
         }
     };
 
+    (@typed_request $state:ident $model:tt $assets:tt $(($key:ident, $question:expr)),+) => {{
+        let request = $crate::SystemOneRequest::new(
+            $state,
+            [$((QuestionKey::$key.as_str(), $question)),+],
+        );
+        $crate::define_questions!(@configure request $model $assets)
+    }};
+
     (@configure $request:ident [$($model:expr)?] [$($assets:expr)?]) => {{
         $(let $request = $request.with_model($model);)?
         $(let $request = ($assets).into_iter().fold($request, |request, (reference, image)| {
@@ -151,7 +174,11 @@ macro_rules! define_questions {
     }};
 
     (@options [] $($key:ident: $question:expr),+ $(,)?) => {
-        $crate::define_questions!(@request $($key: $question),+);
+        $crate::define_questions!(@keys $($key),+);
+
+        fn build_questions() -> impl IntoIterator<Item = (&'static str, $crate::Question)> {
+            [$((QuestionKey::$key.as_str(), $question)),+]
+        }
 
         #[allow(dead_code)] // Consumers can explicitly ignore answer fields.
         struct QuestionAnswers<'a> {
@@ -166,7 +193,7 @@ macro_rules! define_questions {
         }
     };
 
-    (@request $($key:ident: $question:expr),+) => {
+    (@keys $($key:ident),+) => {
         #[allow(non_camel_case_types)]
         #[derive(Clone, Copy)]
         enum QuestionKey {
@@ -179,10 +206,6 @@ macro_rules! define_questions {
                     $(Self::$key => stringify!($key)),+
                 }
             }
-        }
-
-        fn build_questions() -> impl IntoIterator<Item = (&'static str, $crate::Question)> {
-            [$((QuestionKey::$key.as_str(), $question)),+]
         }
     };
 
@@ -211,4 +234,67 @@ macro_rules! define_questions {
     ($($input:tt)+) => {
         $crate::define_questions!(@options [] $($input)+);
     };
+}
+
+/// Defines ignored live tests beside a typed [`define_questions!`] invocation.
+///
+/// Each case sends the question batch to TypeSafe using `TYPESAFE_API_KEY`.
+/// Assertions compare the raw probability of "yes" for Noul answers before
+/// any answer handlers run. Use `>` for a positive case and `<` for a negative one.
+/// Provide `input: value,` after `state` if the questions require a typed input.
+///
+/// Run explicitly with `cargo test live_typesafe -- --ignored`.
+#[macro_export]
+macro_rules! live_typesafe_cases {
+    ($(
+        $case:ident {
+            state: $state:expr,
+            $(input: $input:expr,)?
+            expect: { $($key:path => $comparison:tt $threshold:expr),+ $(,)? } $(,)?
+        }
+    ),+ $(,)?) => {
+        #[cfg(test)]
+        mod live_typesafe {
+            use super::*;
+
+            $(
+                #[test]
+                #[ignore = "makes a live TypeSafe API call"]
+                fn $case() {
+                    let request = build_live_question_request($state $(, $input)?);
+                    let mut result = $crate::__run_live_questions(request);
+
+                    $(
+                        let key: QuestionKey = $key;
+                        let key = key.as_str();
+                        let answer = result.__take_answer::<$crate::NoulAnswer>(key)
+                            .unwrap_or_else(|error| panic!("{error}"));
+                        let probability = answer.probability();
+                        let threshold: f64 = $threshold;
+                        assert!(
+                            probability $comparison threshold,
+                            "{key}: expected yes probability {} {threshold}, got {probability}",
+                            stringify!($comparison),
+                        );
+                    )+
+                }
+            )+
+        }
+    };
+}
+
+#[doc(hidden)]
+pub fn __run_live_questions(request: SystemOneRequest) -> SystemOneResult {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("could not start the TypeSafe test runtime");
+    runtime.block_on(async {
+        let client =
+            TypeSafeClient::from_env().expect("could not configure the live TypeSafe client");
+        client
+            .system_one(request)
+            .await
+            .expect("live TypeSafe request failed")
+    })
 }

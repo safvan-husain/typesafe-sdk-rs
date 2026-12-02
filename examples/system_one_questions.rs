@@ -130,3 +130,33 @@ mod runtime_question_keys {
         run_questions(client, state, prompts).await
     }
 }
+
+mod date_reference {
+    use typesafe_sdk::define_questions;
+
+    #[cfg(test)]
+    use serde_json::json;
+
+    define_questions! {
+        mentions_date: noul {
+            instructions: "Does the message refer to a calendar date?",
+            handle: |answer| -> bool { answer.is_true(0.5) },
+        },
+    }
+
+    // cargo test --example system_one_questions live_typesafe -- --ignored
+    typesafe_sdk::live_typesafe_cases! {
+        appointment_date {
+            state: json!({ "message": "Book me for November 12, 2026." }),
+            expect: {
+                QuestionKey::mentions_date => > 0.85,
+            },
+        },
+        order_number {
+            state: json!({ "message": "My order number is 12112026." }),
+            expect: {
+                QuestionKey::mentions_date => < 0.20,
+            },
+        },
+    }
+}
