@@ -10,8 +10,8 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::routing::{get, post};
 use serde_json::{Value, json};
 use typesafe_sdk::{
-    Answer, ClientConfig, Error, Image, RequestOptions, SystemOneRequest, TypeSafeClient,
-    box_question, choice, noul, score,
+    Answer, AnswerLookupError, ClientConfig, Error, Image, RequestOptions, SystemOneRequest,
+    TypeSafeClient, box_question, choice, noul, score,
 };
 
 async fn serve(app: Router) -> TypeSafeClient {
@@ -88,6 +88,21 @@ async fn sends_questions_and_decodes_keyed_answers() {
     };
     assert_eq!(probabilities[&1], 0.75);
     assert_eq!(result.usage.output_tokens, None);
+
+    let urgent = result.noul("urgent").unwrap();
+    assert_eq!(urgent.probability(), 0.7);
+    assert!(urgent.is_true(0.5));
+    assert!(!urgent.is_true(0.7));
+    assert!(!urgent.is_false(0.5));
+    assert!(urgent.is_false(0.25));
+    assert!(matches!(
+        result.noul("missing"),
+        Err(AnswerLookupError::Missing { key }) if key == "missing"
+    ));
+    assert!(matches!(
+        result.noul("category"),
+        Err(AnswerLookupError::WrongType { key, expected: "noul" }) if key == "category"
+    ));
 }
 
 #[tokio::test]

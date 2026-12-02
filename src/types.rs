@@ -150,6 +150,52 @@ pub struct SystemOneResult {
     pub usage: Usage,
 }
 
+impl SystemOneResult {
+    /// Looks up the Noul answer for a question key.
+    ///
+    /// Returns an error if the key is missing or contains a different answer type.
+    pub fn noul(&self, key: &str) -> Result<NoulAnswer, AnswerLookupError> {
+        match self.answers.get(key) {
+            Some(Answer::Noul { noul }) => Ok(NoulAnswer { probability: *noul }),
+            Some(_) => Err(AnswerLookupError::WrongType {
+                key: key.into(),
+                expected: "noul",
+            }),
+            None => Err(AnswerLookupError::Missing { key: key.into() }),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum AnswerLookupError {
+    #[error("No answer for question {key:?}")]
+    Missing { key: String },
+    #[error("Expected a {expected} answer for question {key:?}")]
+    WrongType { key: String, expected: &'static str },
+}
+
+/// A Noul answer with the probability of a yes response.
+#[derive(Debug, Clone, Copy)]
+pub struct NoulAnswer {
+    probability: f64,
+}
+
+impl NoulAnswer {
+    pub fn probability(&self) -> f64 {
+        self.probability
+    }
+
+    /// Returns whether the probability of yes is strictly greater than the threshold.
+    pub fn is_true(&self, threshold: f64) -> bool {
+        self.probability > threshold
+    }
+
+    /// Returns whether the probability of no is strictly greater than the threshold.
+    pub fn is_false(&self, threshold: f64) -> bool {
+        1.0 - self.probability > threshold
+    }
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Answer {
