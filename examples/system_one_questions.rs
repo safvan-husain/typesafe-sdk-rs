@@ -142,6 +142,19 @@ mod date_reference {
             instructions: "Does the message refer to a calendar date?",
             handle: |answer| -> bool { answer.is_true(0.5) },
         },
+        mentions_order_number: noul {
+            instructions: "Does the message contain an order number?",
+        },
+    }
+
+    #[test]
+    fn request_contains_only_the_expected_questions() {
+        let request = build_live_question_request(
+            json!({ "message": "Book me for November 12, 2026." }),
+            &[QuestionKey::mentions_date],
+        );
+        let keys: Vec<_> = request.questions.keys().map(String::as_str).collect();
+        assert_eq!(keys, ["mentions_date"]);
     }
 
     // cargo test --example system_one_questions live_typesafe -- --ignored
@@ -156,6 +169,7 @@ mod date_reference {
             state: json!({ "message": "My order number is 12112026." }),
             expect: {
                 QuestionKey::mentions_date => < 0.20,
+                QuestionKey::mentions_order_number => > 0.85,
             },
         },
     }

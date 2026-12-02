@@ -97,11 +97,16 @@ macro_rules! define_questions {
         #[allow(dead_code)]
         fn build_live_question_request(
             state: $crate::__JsonValue,
+            expected_keys: &[QuestionKey],
             $($input: $input_type,)?
         ) -> $crate::SystemOneRequest {
-            $crate::define_questions!(@typed_request state [ $($model)? ] [ $($assets)? ]
+            let mut request = $crate::define_questions!(@typed_request state [ $($model)? ] [ $($assets)? ]
                 $(($key, $question)),+
-            )
+            );
+            request.questions.retain(|key, _| {
+                expected_keys.iter().any(|expected| expected.as_str() == key)
+            });
+            request
         }
 
         #[allow(dead_code)] // Consumers can explicitly ignore answer fields.
@@ -238,9 +243,9 @@ macro_rules! define_questions {
 
 /// Defines ignored live tests beside a typed [`define_questions!`] invocation.
 ///
-/// Each case sends the question batch to TypeSafe using `TYPESAFE_API_KEY`.
-/// Assertions compare the raw probability of "yes" for Noul answers before
-/// any answer handlers run. Use `>` for a positive case and `<` for a negative one.
+/// Each case sends only the questions in its `expect` block to TypeSafe using
+/// `TYPESAFE_API_KEY`. Assertions compare the raw probability of "yes" for Noul
+/// answers and skip answer handlers. Use `>` for a positive case and `<` for a negative one.
 /// Provide `input: value,` after `state` if the questions require a typed input.
 ///
 /// Run explicitly with `cargo test live_typesafe -- --ignored`.
@@ -261,13 +266,12 @@ macro_rules! live_typesafe_cases {
                 #[test]
                 #[ignore = "makes a live TypeSafe API call"]
                 fn $case() {
-                    let request = build_live_question_request($state $(, $input)?);
-                    let mut result = $crate::__run_live_questions(request);
+                    let request = build_live_question_request($state, &[$($key),+] $(, $input)?);
+                    let result = $crate::__run_live_questions(request);
 
                     $(
-                        let key: QuestionKey = $key;
-                        let key = key.as_str();
-                        let answer = result.__take_answer::<$crate::NoulAnswer>(key)
+                        let key = $key.as_str();
+                        let answer = result.noul(key)
                             .unwrap_or_else(|error| panic!("{error}"));
                         let probability = answer.probability();
                         let threshold: f64 = $threshold;
