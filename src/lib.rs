@@ -243,52 +243,182 @@ macro_rules! define_questions {
 
 /// Defines ignored live tests beside a typed [`define_questions!`] invocation.
 ///
-/// Each case sends only the questions in its `expect` block to TypeSafe using
-/// `TYPESAFE_API_KEY`. Assertions compare the raw probability of "yes" for Noul
-/// answers and skip answer handlers. Use `>` for a positive case and `<` for a negative one.
-/// Provide `input: value,` after `state` if the questions require a typed input.
+/// Each case sends only the questions in its required `expect` block using
+/// `TYPESAFE_API_KEY`. An optional top-level `expect: { ... },` before the cases
+/// adds checks for the questions selected by each case. Both blocks check raw
+/// answers from the same request. Failures report every failed comparison.
 ///
-/// Run explicitly with `cargo test live_typesafe -- --ignored`.
+/// Use `noul { yes > 0.75, no < 0.30 }` to check either or both probabilities.
+/// Noul `confidence` is the larger of the yes and no probabilities.
+/// For other answers use checks such as `choice { choice == "billing", confidence >= 0.7 }`,
+/// `score { score >= 0.5 }`, or `box { left >= 0.0, right <= 1.0 }`.
+/// Box also supports `top`, `bottom` and `confidence`. A confidence check requires
+/// the API to return a confidence value. The shorthand `=> > 0.75` checks Noul yes.
+///
+/// Provide `input: value,` after `state` if the questions require a typed input.
+/// Run explicitly with `cargo test live_typesafe -- --ignored`. Add
+/// `--show-output` to see the scores from passing checks as well.
 #[macro_export]
 macro_rules! live_typesafe_cases {
-    ($(
+    (@collect $result:ident, $failures:ident, $scope:literal, $key:expr, $kind:ident {
+        $($field:ident $comparison:tt $expected:expr),+ $(,)?
+    }) => {{
+        let key = $key;
+        match $crate::__live_answer::<$crate::define_questions!(@answer_type $kind)>(&$result, key) {
+            Ok(answer) => {
+                $(
+                    let field = stringify!($field);
+                    match $crate::live_typesafe_cases!(@field $kind $field, answer) {
+                        Some(actual) => {
+                            let expected = $expected;
+                            let comparison = stringify!($comparison);
+                            if actual $comparison expected {
+                                eprintln!("[{}] {key}.{field}: got {actual:?}", $scope);
+                            } else {
+                                $failures.push(format!(
+                                    "[{}] {key}.{field}: expected {comparison} {expected:?}, got {actual:?}",
+                                    $scope,
+                                ));
+                            }
+                        }
+                        None => $failures.push(format!("[{}] {key}.{field}: value missing", $scope)),
+                    }
+                )+
+            }
+            Err(error) => $failures.push(format!("[{}] {error}", $scope)),
+        }
+    }};
+
+    (@field noul yes, $answer:ident) => { Some($answer.probability()) };
+    (@field noul no, $answer:ident) => { Some(1.0 - $answer.probability()) };
+    (@field noul confidence, $answer:ident) => {{
+        let yes = $answer.probability();
+        Some(yes.max(1.0 - yes))
+    }};
+    (@field choice choice, $answer:ident) => { Some($answer.choice.as_str()) };
+    (@field box confidence, $answer:ident) => { $answer.confidence };
+    (@field box $field:ident, $answer:ident) => { Some($answer.coordinates.$field) };
+    (@field $kind:ident $field:ident, $answer:ident) => { Some($answer.$field) };
+
+    (@global $result:ident, $selected:ident, $failures:ident, []) => {};
+    (@global $result:ident, $selected:ident, $failures:ident, [{
+        $($key:path => $kind:ident {
+            $($field:ident $comparison:tt $expected:expr),+ $(,)?
+        }),+ $(,)?
+    }]) => {
+        $(
+            let key: QuestionKey = $key;
+            let key = key.as_str();
+            if $selected.iter().any(|selected| selected.as_str() == key) {
+                $crate::live_typesafe_cases!(@collect $result, $failures, "global", key, $kind {
+                    $($field $comparison $expected),+
+                });
+            }
+        )+
+    };
+
+    (@cases $global:tt $(
         $case:ident {
             state: $state:expr,
             $(input: $input:expr,)?
-            expect: { $($key:path => $comparison:tt $threshold:expr),+ $(,)? } $(,)?
+            expect: {
+                $($key:path => $kind:ident {
+                    $($field:ident $comparison:tt $expected:expr),+ $(,)?
+                }),+ $(,)?
+            } $(,)?
         }
     ),+ $(,)?) => {
         #[cfg(test)]
         mod live_typesafe {
             use super::*;
 
+            pub(super) fn check_global_expectations(
+                _result: &$crate::SystemOneResult,
+                _selected: &[QuestionKey],
+                _failures: &mut ::std::vec::Vec<::std::string::String>,
+            ) {
+                $crate::live_typesafe_cases!(@global _result, _selected, _failures, $global);
+            }
+
             $(
                 #[test]
                 #[ignore = "makes a live TypeSafe API call"]
                 fn $case() {
-                    let request = build_live_question_request($state, &[$($key),+] $(, $input)?);
+                    let selected = &[$($key),+];
+                    let request = build_live_question_request($state, selected $(, $input)?);
                     let result = $crate::__run_live_questions(request);
+                    let mut failures = ::std::vec::Vec::new();
 
                     $(
-                        let key = $key.as_str();
-                        let answer = result.noul(key)
-                            .unwrap_or_else(|error| panic!("{error}"));
-                        let probability = answer.probability();
-                        let threshold: f64 = $threshold;
-                        assert!(
-                            probability $comparison threshold,
-                            "{key}: expected yes probability {} {threshold}, got {probability}",
-                            stringify!($comparison),
-                        );
+                        $crate::live_typesafe_cases!(@collect result, failures, "case", $key.as_str(), $kind {
+                            $($field $comparison $expected),+
+                        });
                     )+
+                    check_global_expectations(&result, selected, &mut failures);
+
+                    assert!(failures.is_empty(), "{}", failures.join("\n"));
                 }
             )+
         }
     };
+
+    (@cases $global:tt $(
+        $case:ident {
+            state: $state:expr,
+            $(input: $input:expr,)?
+            expect: { $($key:path => $comparison:tt $threshold:expr),+ $(,)? } $(,)?
+        }
+    ),+ $(,)?) => {
+        $crate::live_typesafe_cases! {
+            @cases $global
+            $(
+                $case {
+                    state: $state,
+                    $(input: $input,)?
+                    expect: { $($key => noul { yes $comparison $threshold }),+ },
+                }
+            ),+
+        }
+    };
+
+    (expect: $global:tt, $($cases:tt)+) => {
+        $crate::live_typesafe_cases!(@cases [$global] $($cases)+);
+    };
+
+    (@$stage:ident $($rest:tt)*) => {
+        compile_error!("Invalid live_typesafe_cases! syntax");
+    };
+
+    ($($cases:tt)+) => {
+        $crate::live_typesafe_cases!(@cases [] $($cases)+);
+    };
 }
 
 #[doc(hidden)]
-pub fn __run_live_questions(request: SystemOneRequest) -> SystemOneResult {
+pub fn __live_answer<T: __TypedAnswer>(
+    result: &SystemOneResult,
+    key: &str,
+) -> Result<T, AnswerLookupError> {
+    let answer = result
+        .answers
+        .get(key)
+        .cloned()
+        .ok_or_else(|| AnswerLookupError::Missing { key: key.into() })?;
+    T::decode(answer).ok_or_else(|| AnswerLookupError::WrongType {
+        key: key.into(),
+        expected: T::KIND,
+    })
+}
+
+#[doc(hidden)]
+pub fn __run_live_questions(mut request: SystemOneRequest) -> SystemOneResult {
+    if !request.assets.is_empty() {
+        let questions = serde_json::to_value(&request.questions)
+            .expect("could not serialize the live test questions");
+        request.assets.retain(|alias, _| {
+            !alias.is_empty() && client::has_asset_reference(&request.state, &questions, alias)
+        });
+    }
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()

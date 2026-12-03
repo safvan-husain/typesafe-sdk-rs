@@ -157,19 +157,89 @@ mod date_reference {
         assert_eq!(keys, ["mentions_date"]);
     }
 
+    #[test]
+    fn checks_raw_answers_for_each_question_kind() {
+        let result: typesafe_sdk::SystemOneResult = serde_json::from_value(json!({
+            "model": "test",
+            "answers": {
+                "date": { "type": "noul", "noul": 0.33 },
+                "category": {
+                    "type": "choice", "choice": "appointment", "confidence": 0.9,
+                    "probabilities": { "appointment": 0.9 }
+                },
+                "detail": {
+                    "type": "score", "score": 0.75, "confidence": 0.9,
+                    "legend": {}, "probabilities": {}
+                },
+                "region": {
+                    "type": "box", "box": { "left": 0.2, "top": 0.3, "right": 0.7, "bottom": 0.8 }
+                }
+            },
+            "usage": {}
+        }))
+        .unwrap();
+
+        let mut failures = Vec::new();
+        typesafe_sdk::live_typesafe_cases!(@collect result, failures, "case", "date", noul {
+            yes < 0.40, no > 0.60
+        });
+        typesafe_sdk::live_typesafe_cases!(@collect result, failures, "case", "category", choice {
+            choice == "appointment", confidence >= 0.85
+        });
+        typesafe_sdk::live_typesafe_cases!(@collect result, failures, "case", "detail", score { score >= 0.7 });
+        typesafe_sdk::live_typesafe_cases!(@collect result, failures, "case", "region", box { left > 0.1, right < 0.9 });
+        assert!(failures.is_empty(), "{failures:?}");
+    }
+
+    #[test]
+    fn reports_case_and_global_failures_for_selected_questions() {
+        let result: typesafe_sdk::SystemOneResult = serde_json::from_value(json!({
+            "model": "test",
+            "answers": {
+                "mentions_date": { "type": "noul", "noul": 0.625 },
+                "mentions_order_number": { "type": "noul", "noul": 0.5 }
+            },
+            "usage": {}
+        }))
+        .unwrap();
+
+        let mut failures = Vec::new();
+        typesafe_sdk::live_typesafe_cases!(@collect result, failures, "case", "mentions_date", noul {
+            yes > 0.85, no < 0.20
+        });
+        live_typesafe::check_global_expectations(
+            &result,
+            &[QuestionKey::mentions_date],
+            &mut failures,
+        );
+
+        assert_eq!(
+            failures,
+            [
+                "[case] mentions_date.yes: expected > 0.85, got 0.625",
+                "[case] mentions_date.no: expected < 0.2, got 0.375",
+                "[global] mentions_date.confidence: expected >= 0.8, got 0.625",
+            ]
+        );
+    }
+
     // cargo test --example system_one_questions live_typesafe -- --ignored
     typesafe_sdk::live_typesafe_cases! {
+        expect: {
+            QuestionKey::mentions_date => noul { confidence >= 0.80 },
+            QuestionKey::mentions_order_number => noul { confidence >= 0.80 },
+        },
         appointment_date {
             state: json!({ "message": "Book me for November 12, 2026." }),
             expect: {
-                QuestionKey::mentions_date => > 0.85,
+                QuestionKey::mentions_date => noul { yes > 0.85 },
             },
         },
         order_number {
             state: json!({ "message": "My order number is 12112026." }),
             expect: {
-                QuestionKey::mentions_date => < 0.20,
-                QuestionKey::mentions_order_number => > 0.85,
+                QuestionKey::mentions_date => noul { no > 0.80 },
+                QuestionKey::mentions_order_number => noul { yes > 0.85, no < 0.20 },
             },
         },
     }

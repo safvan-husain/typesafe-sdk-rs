@@ -153,13 +153,7 @@ impl TypeSafeClient {
             let mut assets = BTreeMap::new();
             for (alias, image) in request.assets {
                 if alias.is_empty()
-                    || !contains_reference(&payload["state"], &alias)
-                        && !payload["questions"].as_object().into_iter().flatten().any(
-                            |(_, question)| {
-                                contains_reference(&question["instructions"], &alias)
-                                    || contains_reference(&question["criteria"], &alias)
-                            },
-                        )
+                    || !has_asset_reference(&payload["state"], &payload["questions"], &alias)
                 {
                     return Err(Error::InvalidRequest(format!(
                         "Unused image reference {alias:?}"
@@ -338,6 +332,18 @@ fn validate_request(request: &SystemOneRequest) -> Result<(), Error> {
         return Err(Error::InvalidRequest(format!("{name}: {message}")));
     }
     Ok(())
+}
+
+pub(crate) fn has_asset_reference(state: &Value, questions: &Value, alias: &str) -> bool {
+    contains_reference(state, alias)
+        || questions
+            .as_object()
+            .into_iter()
+            .flatten()
+            .any(|(_, question)| {
+                contains_reference(&question["instructions"], alias)
+                    || contains_reference(&question["criteria"], alias)
+            })
 }
 
 fn contains_reference(value: &Value, reference: &str) -> bool {
